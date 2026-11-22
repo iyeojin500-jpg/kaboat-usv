@@ -42,6 +42,10 @@ class OrderRecord:
     best_amr_out: str = ""
     assign_dist_out: int = 0  # 출고 배정 시 AMR → 피킹 위치 거리(m)
     chained_out: bool = False # 출고 작업을 작업장 복귀 없이 직전 작업 위치에서 바로 시작
+    status: str = ""          # 완료 / 취소 / 미완료 (현실적 제약)
+    urgent: bool = False      # 긴급 주문
+    reassigned: int = 0       # 재배정 횟수
+    held: int = 0             # 보류 횟수
     inefficient: bool = False
     extra_time: int = 0
     extra_dist: int = 0
@@ -125,7 +129,9 @@ class SimResult:
         return sec(max(o.complete for o in self.orders))
 
     def avg(self, attr) -> float:
-        return sum(sec(getattr(o, attr)) for o in self.orders) / len(self.orders)
+        """완료된 주문 평균 (취소·미완료 주문 제외 — 이상적 환경은 전부 완료라 결과 동일)."""
+        done = [o for o in self.orders if o.complete > 0 and o.status != "취소"]
+        return sum(sec(getattr(o, attr)) for o in done) / len(done)
 
     def utilization(self, a: AMRStats) -> float:
         """(기존 정의) 설비 가동률 = (이동 + 작업) / 전체시간."""

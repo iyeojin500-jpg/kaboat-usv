@@ -38,6 +38,14 @@ class Disturbance:
     def on_order_done(self, sim, amr, order):
         pass
 
+    def on_rfid(self, sim, amr, task) -> bool:
+        """입고 RFID 구역 도착 시. True 를 반환하면 이 방해요소가 처리 (엔진 기본 동작 생략)."""
+        return False
+
+    def on_pick(self, sim, amr, task) -> bool:
+        """출고 피킹 위치 도착(실물 확인) 시. True 를 반환하면 이 방해요소가 처리."""
+        return False
+
     def report(self) -> dict:
         return {}
 

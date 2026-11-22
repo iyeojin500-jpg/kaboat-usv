@@ -27,6 +27,7 @@ AGE_WEIGHT_PER_TICKS = 1200      # 120초 기다릴 때마다 착수시각 가�
 CONGESTION_PENALTY = 100         # tick: 다른 AMR 가 작업 중인 저장구역과 같은 곳으로 보내는 배정에 가산
 SPAN_COEF = 1                    # makespan(가장 늦게 끝나는 AMR) 비용 계수 → 작업량 균형
 SOLVE_LIMIT_MS = 200
+URGENT_WEIGHT = 30               # 긴급 주문 착수시각 가중치 (현실적 제약 G3)
 
 
 class ORToolsDispatcher:
@@ -86,7 +87,8 @@ class ORToolsDispatcher:
             tdim.CumulVar(routing.Start(v)).SetRange(offset, offset)
         for n, t in enumerate(cands):
             age = max(0, now - P.ticks(t.release))
-            tdim.SetCumulVarSoftUpperBound(mgr.NodeToIndex(V + n), 0, 1 + age // AGE_WEIGHT_PER_TICKS)
+            w = 1 + age // AGE_WEIGHT_PER_TICKS + (URGENT_WEIGHT if t.order.urgent else 0)
+            tdim.SetCumulVarSoftUpperBound(mgr.NodeToIndex(V + n), 0, w)
 
         prm = pywrapcp.DefaultRoutingSearchParameters()
         prm.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC

@@ -57,10 +57,11 @@ class Order:
     t_pick: float             # 랙 피킹
     t_unload: float           # 출고장 하역
     rfid: str                 # OK / FAIL(감지 → 작업자 개입) / MISREAD(미감지 → WMS 불일치)
+    urgent: bool = False      # 긴급 출고 주문 (현실적 제약 G3) — 입고 없이 기존 재고를 출고
 
     @property
     def order_id(self) -> str:
-        return f"O{self.job_id:04d}"
+        return f"U{self.job_id - 9000:03d}" if self.urgent else f"O{self.job_id:04d}"
 
     @property
     def rack_cell(self):
@@ -104,13 +105,17 @@ generate_jobs = generate_orders   # 이전 이름 호환
 class Task:
     """AMR 1대가 한 번에 수행하는 작업 단위. kind = "IN"(입고) / "OUT"(출고)."""
 
-    __slots__ = ("order", "kind", "ready", "amr")
+    __slots__ = ("order", "kind", "ready", "amr", "hold_until", "resume", "reassigned", "held")
 
     def __init__(self, order: Order, kind: str, ready: int):
         self.order = order
         self.kind = kind
         self.ready = ready          # 작업 가능해진 tick (입고=주문 발생, 출고=입고 완료)
         self.amr = ""
+        self.hold_until = 0         # 보류 중이면 이 tick 까지 배정 불가 (현실적 제약: 작업자 확인 대기)
+        self.resume = ""            # 재개 지점 ("RFID_HELD": RFID 보류 버퍼에서 다시 적재)
+        self.reassigned = 0         # 재배정 횟수
+        self.held = 0               # 보류 횟수
 
     @property
     def order_id(self) -> str:
@@ -134,13 +139,15 @@ class Task:
 
     @property
     def priority(self):
-        """우선순위: 먼저 발생한 주문 먼저, 같은 주문이면 입고 → 출고."""
-        return (self.order.release, self.order.job_id, self.kind == "OUT")
+        """우선순위: 긴급 주문 먼저, 그다음 먼저 발생한 주문, 같은 주문이면 입고 → 출고."""
+        return (not self.order.urgent, self.order.release, self.order.job_id, self.kind == "OUT")
 
     @property
     def start_cell(self):
-        from .layout import INBOUND_STATION
-        return INBOUND_STATION if self.kind == "IN" else self.order.rack_cell
+        from .layout import INBOUND_STATION, RFID_GATE
+        if self.kind == "IN":
+            return RFID_GATE if self.resume == "RFID_HELD" else INBOUND_STATION
+        return self.order.rack_cell
 
     @property
     def end_cell(self):
@@ -229,6 +236,31 @@ class Inventory:
         self.wms[rack][pick] = None
         self.fifo[rack].remove(pick)
         return tote_out
+
+    def lose(self, rack: str, slot: str | None) -> str | None:
+        """결품 확인: 실물이 없는 것으로 판명 → 실물·WMS 모두 비움 (현실적 제약 G1)."""
+        if slot is None:
+            slot = next((s for s in self.fifo[rack] if s not in self.reserved), None)
+        if slot is None:
+            return None
+        self.reserved.discard(slot)
+        self.actual[rack][slot] = None
+        self.wms[rack][slot] = None
+        if slot in self.fifo[rack]:
+            self.fifo[rack].remove(slot)
+        return slot
+
+    def snapshot_counts(self) -> tuple[int, int]:
+        """(보관 항목 수, WMS 와 실물이 일치하는 항목 수) — 실물·WMS 어느 쪽에든 기록된 슬롯 기준."""
+        items = match = 0
+        for rack in self.actual:
+            for s, v in self.actual[rack].items():
+                w = self.wms[rack][s]
+                if v is None and w is None:
+                    continue
+                items += 1
+                match += v == w
+        return items, match
 
     def accuracy(self) -> tuple[int, int, float]:
         """누적 재고 정확도 (일치 기록 수, 전체 기록 수, %) — 초기 재고 + 실행 중 적치된 모든 토트 기록 중

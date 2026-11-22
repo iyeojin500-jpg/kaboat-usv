@@ -312,6 +312,9 @@ def build(results: str, out: str):
         return SYS("재고 정확도(%)", case)
 
     kpi_sheet(wb, KPI_F)
+    cmp_path = os.path.join(os.path.dirname(os.path.abspath(results)), "results_constrained", "comparison.csv")
+    if os.path.exists(cmp_path):
+        constrained_sheet(wb, cmp_path)
     wb.calculation.fullCalcOnLoad = True
     wb.save(out)
     return out
@@ -376,6 +379,120 @@ def kpi_sheet(wb, KPI_F):
         ws.column_dimensions[col].width = w
     for r in range(5, 5 + len(KPIS)):
         ws.row_dimensions[r].height = 30
+
+
+CONS_KPIS = [  # (KPI 이름(comparison.csv 열 접두어), 표시 이름, 방향, 목표 하한, 상한, 판정 종류)
+    ("완료율(%)", "완료율(%)", +1, None, None, None),
+    ("작업 처리시간(평균, s)", "작업 처리시간(s)", -1, 0.20, 0.30, "range"),
+    ("설비 가동률 — 실작업(%)", "설비 가동률 실작업(%)", +1, 0.15, None, "min"),
+    ("재고 일치율 최종(%)", "재고 일치율 최종(%)", +1, None, None, "inv"),
+    ("인력 의존도 — 충돌 해결 개입시간(s)", "인력 의존도 개입시간(s)", -1, 0.10, 0.15, "range"),
+    ("주문 대응시간(평균, s)", "주문 대응시간(s)", -1, 0.25, None, "min"),
+]
+CONS_EXTRA = [("재고 일치율 최저(%)", "재고 일치율 최저(%)"), ("오류 복구율(%)", "오류 복구율(%)"),
+              ("긴급 주문 납기(15분) 준수율(%)", "긴급 납기 준수율(%)"), ("완료시간(makespan, s)", "Makespan(s)"),
+              ("우회 추가 거리(m)", "우회 추가 거리(m)"), ("재배정(장애 대응)", "재배정 횟수"),
+              ("보류(장애 대응)", "보류 횟수"), ("취소 주문", "취소 주문"),
+              ("장애 대응 작업자 시간(s)", "장애 대응 작업자 시간(s)"), ("장애 정지시간(s)", "장애 정지시간(s)")]
+
+
+def constrained_sheet(wb, path):
+    """현실적 제약 비교: 행 = 4 시나리오 (+ 이상적 환경 기준 행), 열 = 완료율·5 KPI 의
+    CASE1·CASE2·개선율·성능저하(이상 대비)·판정. 측정값은 results_constrained/comparison.csv, 나머지는 수식."""
+    with open(path, encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    scen = [r for r in rows if not r["시나리오"].startswith("이상적")]
+    ideal = {c: next(r for r in rows if r["시나리오"] == f"이상적 환경 {c} (참고)") for c in ("CASE1", "CASE2")}
+    ws = wb.create_sheet("현실적 제약 비교", 1)
+    ws["A1"] = "현실적 제약 비교 — 4 시나리오 × CASE1·CASE2 (seed 42, 동일 장애·동일 시점)"
+    ws["A1"].font = f(True, size=14)
+    ws["A2"] = ("개선율 = CASE1 → CASE2 (양수 = CASE2 우세). 성능저하 = 같은 CASE 의 이상적 환경 대비 (양수 = 나빠짐). "
+                "판정 = CASE2 기준 기업 목표. 측정값은 시뮬레이션 실행값, 개선율·저하·판정은 수식.")
+    ws["A2"].font = f(color="555555", size=9)
+    R0, R1 = 4, 5                      # 블록 제목 / 세부 제목
+    first, ideal_r = 6, 6 + len(scen) + 1
+    ws.cell(R1, 1, "시나리오")
+    ws.merge_cells(start_row=R0, start_column=1, end_row=R1, end_column=1)
+    ws.cell(R0, 1, "시나리오")
+    col = 2
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    for key, label, d, low, high, kind in CONS_KPIS:
+        sub = ["CASE1", "CASE2", "개선율", "CASE1 저하", "CASE2 저하"] + (["판정(CASE2)"] if kind else [])
+        ws.merge_cells(start_row=R0, start_column=col, end_row=R0, end_column=col + len(sub) - 1)
+        ws.cell(R0, col, label)
+        for i, h in enumerate(sub):
+            ws.cell(R1, col + i, h)
+        c1, c2 = get_column_letter(col), get_column_letter(col + 1)
+        for k, r in enumerate(scen):
+            rr = first + k
+            ws.cell(rr, col, num(r[f"{key} CASE1"]))
+            ws.cell(rr, col + 1, num(r[f"{key} CASE2"]))
+            if d < 0:
+                ws.cell(rr, col + 2, f'=IF({c1}{rr}=0,"-",({c1}{rr}-{c2}{rr})/{c1}{rr})')
+                ws.cell(rr, col + 3, f'=IF({c1}${ideal_r}=0,"-",({c1}{rr}-{c1}${ideal_r})/{c1}${ideal_r})')
+                ws.cell(rr, col + 4, f'=IF({c2}${ideal_r}=0,"-",({c2}{rr}-{c2}${ideal_r})/{c2}${ideal_r})')
+            else:
+                ws.cell(rr, col + 2, f'=IF({c1}{rr}=0,"-",({c2}{rr}-{c1}{rr})/{c1}{rr})')
+                ws.cell(rr, col + 3, f'=IF({c1}${ideal_r}=0,"-",({c1}${ideal_r}-{c1}{rr})/{c1}${ideal_r})')
+                ws.cell(rr, col + 4, f'=IF({c2}${ideal_r}=0,"-",({c2}${ideal_r}-{c2}{rr})/{c2}${ideal_r})')
+            g = get_column_letter(col + 2)
+            if kind == "range":
+                ws.cell(rr, col + 5, f'=IF({g}{rr}<{low},"미달",IF({g}{rr}>{high},"초과 달성","달성"))')
+            elif kind == "min":
+                ws.cell(rr, col + 5, f'=IF({g}{rr}>={low},"달성","미달")')
+            elif kind == "inv":
+                ws.cell(rr, col + 5, f'=IF({c2}{rr}>=98,"달성","미달")')
+            for i in range(len(sub)):
+                ws.cell(rr, col + i).number_format = "#,##0.0" if i < 2 else ("+0.0%;-0.0%;0.0%" if i < 5 else "General")
+        ws.cell(ideal_r, col, num(ideal["CASE1"].get(f"{key} CASE1")))
+        ws.cell(ideal_r, col + 1, num(ideal["CASE2"].get(f"{key} CASE2")))
+        for i in (0, 1):
+            ws.cell(ideal_r, col + i).number_format = "#,##0.0"
+        col += len(sub)
+    # 부가 지표 (CASE1·CASE2 값)
+    for key, label in CONS_EXTRA:
+        ws.merge_cells(start_row=R0, start_column=col, end_row=R0, end_column=col + 1)
+        ws.cell(R0, col, label)
+        ws.cell(R1, col, "CASE1")
+        ws.cell(R1, col + 1, "CASE2")
+        for k, r in enumerate(scen):
+            for i, c in enumerate(("CASE1", "CASE2")):
+                v = num(r.get(f"{key} {c}"))
+                ws.cell(first + k, col + i, v if v is not None else "-").number_format = "#,##0.0"
+        col += 2
+    for k, r in enumerate(scen):
+        ws.cell(first + k, 1, r["시나리오"])
+    ws.cell(ideal_r, 1, "이상적 환경 (기준)")
+    last_col = col - 1
+    for rr in range(R0, ideal_r + 1):
+        for cc in range(1, last_col + 1):
+            c = ws.cell(rr, cc)
+            if rr in (R0, R1):
+                c.font, c.fill = f(True, "FFFFFF"), HDR_FILL
+                c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            else:
+                c.font = f(bold=(cc == 1))
+                c.alignment = Alignment(horizontal="left" if cc == 1 else "center", vertical="center")
+                if rr == ideal_r:
+                    c.fill = GRP_FILL
+            c.border = BOX
+    ws.column_dimensions["A"].width = 26
+    for cc in range(2, last_col + 1):
+        ws.column_dimensions[get_column_letter(cc)].width = 11
+    ws.row_dimensions[R0].height = 30
+    ws.freeze_panes = "B6"
+    notes = ["· G1 ① 정보·데이터 오류: RFID 잘못된 태그(입고 3%), 재고 불일치(출고 3%, 그중 일부 결품 → 주문 취소)",
+             "· G2 ② AMR 운행 장애: 위치 인식 오류 3회(재위치 10~30초), 통로 장애물 3회(60·180·300초 중 랜덤)",
+             "· G3 ③ 실시간 운영 변동: 30분 시점 긴급 출고 10건(15분 납기), AMR–WMS 통신 두절 4회",
+             "· G4 복합: ①+②+③ 동시. 이상적 환경 행 = 장애 없는 기존 결과 (results/), 재고 일치율은 종료 시점 기준."]
+    for i, t in enumerate(notes):
+        ws.cell(ideal_r + 2 + i, 1, t).font = f(size=9, color="333333")
 
 
 def main():

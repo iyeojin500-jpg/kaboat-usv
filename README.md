@@ -14,10 +14,18 @@ python run.py --ablation                 # 레이어별 기여도 (OR-Tools만 /
 python run.py --gap-scale 3              # 민감도: 주문 발생 간격 3배 (부하 낮춤)
 python tools/collisions_from_events.py   # 저장된 충돌 기록으로 충돌별 작업자 개입시간 계산 (재실행 없음)
 python tools/kpi_from_csv.py             # 저장된 CSV 로 KPI 재계산 → simulation_comparison.csv, summary.md (재실행 없음)
-python tools/make_excel.py               # results/결과정리.xlsx (기대효과KPI·결과정리·원본 데이터 시트)
+python tools/make_excel.py               # results/결과정리.xlsx (기대효과KPI·현실적 제약 비교·결과정리·원본 데이터 시트)
+python tools/run_constrained.py          # [기말 최종] 현실적 제약 4 시나리오 × CASE1·CASE2 → results_constrained/ (약 10분)
 python visualize.py                      # 시각화: 두 CASE 나란히 재생 (pygame 창)
 python visualize.py --start 4000         # 피크1 직전부터
 ```
+
+## 현실적 제약조건 비교 (기말 최종)
+이상적 환경(`results/`)은 그대로 두고, 정보·데이터 오류 / AMR 운행 장애 / 실시간 운영 변동을 같은 계획(seed 42)으로
+CASE1·CASE2 에 넣은 결과를 `results_constrained/` 에 저장한다 (G1 ①, G2 ②, G3 ③, G4 복합).
+CASE1 은 단순 대기·스킵, CASE2 는 보류·재배정·재계획으로 복구한다. 설계·가정값: [`docs/constrained_experiment.md`](docs/constrained_experiment.md),
+구현: `amr_sim/constraints.py`. 시나리오 폴더마다 주문별·AMR별·충돌·문제 에피소드·장애 대응 기록·재고 일치율 시계열 CSV,
+전체 비교는 `results_constrained/comparison.csv`·`summary.md` 와 엑셀 "현실적 제약 비교" 시트.
 
 ## 주문 1건 = 작업 2개
 - **입고 작업**: 입고장(15,19) 적재 → RFID 구역(15,17) 인식 → 저장구역 A~J 빈 슬롯에 적치

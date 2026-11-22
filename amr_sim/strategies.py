@@ -26,7 +26,10 @@ class IndependentPlanner:
     def __init__(self, grid: Grid):
         self.grid = grid
 
+    dynamic: set = frozenset()        # 엔진이 넘겨주는 통로 장애물 칸 (없으면 비어 있음)
+
     def plan(self, start, goal, avoid=None):
-        if avoid:
-            return astar(self.grid, start, goal, avoid)
+        block = set(avoid or ()) | set(self.dynamic)
+        if block:
+            return astar(self.grid, start, goal, block)
         return list(static_path(start, goal))

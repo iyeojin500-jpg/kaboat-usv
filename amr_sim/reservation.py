@@ -71,6 +71,7 @@ class ReservationTable:
         k = _key(cell)
         self.cells[k].append(entry)
         self.owned[agent].append((k, entry))
+        return k, entry
 
     def release_agent(self, agent: int):
         for cell, entry in self.owned.pop(agent, []):

@@ -34,7 +34,7 @@ from .layout import (AMR_HOMES, INBOUND_STATION, NARROW_PASSAGE, OUTBOUND_STATIO
                      Grid, build_grid, render_ascii)
 from .metrics import AMRStats, OrderRecord, SimResult
 from .motion import path_ticks, traverse_ticks
-from .pathfinding import distance, static_path
+from .pathfinding import astar, distance, static_path
 from .problems import ProblemDetector
 
 T = P.ticks
@@ -43,6 +43,7 @@ SIDESTEP_AFTER = 100     # tick (CASE1 마주 보고 막힘 → 비켜서기)
 PLAN_RETRY = 10          # tick (CASE2 경로 없음 → 재시도)
 REDISPATCH_EVERY = 50    # tick (대기 주문 + 빈 AMR 가 있을 때 재배정 주기)
 MISMATCH_SIDESTEP = 3
+WAIT_TASKS = ("TAGFIX", "COUNT")   # 작업자 확인을 기다리는 정지 (작업 아님 → 대기로 분류)
 RESOLVE_COOLDOWN = 100   # tick: 해결 직후 10초 안의 같은 쌍·같은 위치 충돌은 같은 상황으로 봄    # CASE2 예약 어긋남이 움직임 없이 3번 반복되면 비켜서기
 
 
@@ -65,6 +66,7 @@ class AMR:
         self.saved_goal = None                 # CASE2 비켜서기 중 원래 목적지
         self.mismatch_streak = 0               # CASE2 움직이지 못한 채 연속된 예약 어긋남 횟수
         self.frozen_until = 0                  # 충돌 → 작업자 해결 중이면 이 tick 까지 정지
+        self.unreach_since = None              # 장애물로 목적지에 갈 길이 없어진 tick
         self.resolve_sidestep = False          # 정면 충돌 해결: 작업자가 이 AMR 를 옆으로 비켜 세움
         self.next_cell = None
         self.move_left = 0
@@ -105,6 +107,16 @@ class AMR:
         return f"{self.name}:{j}/{s}"
 
 
+class _Obstacle:
+    """통로 장애물 표시용 (점유자처럼 취급되지만 AMR 아님)."""
+    name, idx, job, next_cell, waiting, blocker, path, attempt, schedule, stage = (
+        "OBSTACLE", -1, None, None, False, None, None, None, None, "")
+    tasks = ()
+
+
+OBSTACLE = _Obstacle()
+
+
 class Simulation:
     def __init__(self, name: str, orders: list[Order], dispatcher, planner, n_amr: int = P.AMR_COUNT,
                  grid: Grid | None = None, disturbances=(), seed: int = P.SEED, chaining: bool = False):
@@ -129,6 +141,16 @@ class Simulation:
         self.collisions: list[dict] = []
         self.resolved: dict = {}                   # (AMR 쌍, 위치) → 같은 충돌로 보는 마지막 tick
         self.queue: list[Task] = []   # 대기 작업 (입고 작업 + 선행조건을 충족한 출고 작업)
+        # ---- 현실적 제약(방해요소) 지원 — 방해요소가 없으면 아무 영향 없음
+        self.smart = chaining         # 복구 지능: CASE2(True) = 보류·재배정·재계획 / CASE1(False) = 단순 대기·스킵
+        self.dynamic_blocked: set = set()          # 통로 장애물로 막힌 칸
+        planner.dynamic = self.dynamic_blocked
+        self._reach_cache: dict = {}
+        self.obstacle_since: dict = {}
+        self._obs_entries: dict = {}
+        self.extra_orders = 0         # 실행 중 추가된 주문 수 (긴급 주문)
+        self.canceled = 0             # 취소된 주문 수 (결품 등)
+        self.event_log: list[dict] = []           # 방해요소 발생·대응 기록 (STEP 2 관찰)
         self.records: dict[int, OrderRecord] = {}
         self.tag_ready: dict[int, int] = {}
         self.tagger_free = 0
@@ -170,8 +192,14 @@ class Simulation:
     def task_feasible(self, task: Task) -> bool:
         """후속 작업 후보 조건: 대기 목록에 있다 = 존재·미완료·미배정·선행조건 충족 (출고는 입고 완료 후에만 생성).
         여기서 추가로 실제 화물/빈 저장 위치를 확인한다. 금지칸·장애물·경로·충돌은 경로 계획이 보장."""
+        if task.hold_until > self.now:          # 보류 중 (작업자 확인·정정 대기)
+            return False
+        if self.smart and self.dynamic_blocked and self.obstacle_age() >= P.ticks(60):
+            # CASE2: 장애물이 길어지면 지금 접근할 수 없는 작업은 미루고 접근 가능한 작업부터
+            if not (self.reachable(INBOUND_STATION, task.start_cell) and self.reachable(task.start_cell, task.end_cell)):
+                return False
         if task.kind == "IN":
-            return self.inventory.can_place(task.rack)
+            return task.resume == "RFID_HELD" or self.inventory.can_place(task.rack)
         return self.inventory.can_pick(task.rack)
 
     def available_amrs(self):
@@ -228,11 +256,15 @@ class Simulation:
             if cost >= min_cost * (1 + P.DISPATCH_CHECK_RATIO) and not rec.manual_check:
                 rec.manual_check = True
                 self.worker_ticks["수동 배차 확인"] += T(P.DISPATCH_CHECK_SEC)
+        if task.kind == "OUT" and task.order.urgent and not rec.assign:
+            rec.assign = self.now                  # 긴급 주문은 출고 작업 배정이 곧 작업시작
         task.amr = a.name
         a.job, a.rec = task, rec
         a.stats.chained += chained
         a.rack_cell, a.slots = None, (None, None)
-        if task.kind == "IN":
+        if task.kind == "IN" and task.resume == "RFID_HELD":
+            self.set_goal(a, RFID_GATE, "TO_RFIDBUF")   # 보류됐던 토트를 RFID 버퍼에서 다시 적재
+        elif task.kind == "IN":
             self.set_goal(a, INBOUND_STATION, "TO_IN")
         else:                       # 출고: 출고 위치 선정(FIFO 실제 화물) 후 그 슬롯 앞으로
             pick = self.inventory.choose_pick(task.rack)
@@ -264,6 +296,10 @@ class Simulation:
         if a.stage == "TO_IN":
             rec.t_in = self.now
             a.stage = "AT_IN"           # 태그 부착 완료를 기다린 뒤 적재
+        elif a.stage == "TO_RFIDBUF":
+            self.run_tasks(a, "AT_RFIDBUF", [("LOAD", T(o.t_load))], self.after_reload)
+        elif a.stage == "TO_RFID" and self.hook_rfid(a, task):
+            return
         elif a.stage == "TO_RFID":
             tasks = [("RFID", T(P.RFID_READ))]
             self.rfid[o.rfid] += 1
@@ -275,6 +311,8 @@ class Simulation:
         elif a.stage == "TO_RACK":
             tasks = [("PLACE", T(o.t_place)), ("WMS", T(P.RFID_WMS))]
             self.run_tasks(a, "AT_RACK", tasks, self.after_place)
+        elif a.stage == "TO_PICK" and self.hook_pick(a, task):
+            return
         elif a.stage == "TO_PICK":
             tasks = [("PICK", T(o.t_pick)), ("WMS", T(P.RFID_WMS))]
             for d in self.disturbances:
@@ -286,6 +324,12 @@ class Simulation:
     def after_load(self, a: AMR):
         a.loaded = True
         self.set_goal(a, RFID_GATE, "TO_RFID")
+
+    def after_reload(self, a: AMR):
+        """RFID 보류 버퍼에서 다시 적재 → (RFID 는 이미 정정됨) 저장구역으로."""
+        a.loaded = True
+        a.job.resume = ""
+        self.after_rfid(a)
 
     def after_rfid(self, a: AMR):
         a.rec.t_rfid = self.now
@@ -333,6 +377,8 @@ class Simulation:
     # ------------------------------------------------------------ 점유·대기
     def holder(self, cell, a: AMR):
         """cell 에 들어가지 못하게 막는 AMR (좁은 통로는 구역 전체 1대)."""
+        if cell in self.dynamic_blocked:
+            return OBSTACLE
         o = self.occupied.get(cell)
         if o is not None and o is not a:
             return o
@@ -361,7 +407,15 @@ class Simulation:
     # ------------------------------------------------------------ CASE1: 독립 A*
     def step_independent(self, a: AMR) -> str:
         if not a.path:
+            if self.now < a.retry_at:
+                return self.mark_wait(a)
             a.path = self.planner.plan(a.cell, a.goal)
+            if not a.path:                         # 장애물로 목적지까지 길이 없음 → 정지 대기 후 재시도
+                a.path = None
+                a.retry_at = self.now + PLAN_RETRY
+                self.note_unreachable(a)
+                return self.mark_wait(a)
+        a.unreach_since = None
         nxt = a.path[0]
         owner = self.holder(nxt, a)
         if owner is None:
@@ -371,6 +425,9 @@ class Simulation:
             if was_waiting:
                 a.restart_left = P.RESTART_TICKS
             return "go"
+        if owner is OBSTACLE:                      # 장애물 앞: 우회 경로 재탐색
+            a.path = None
+            return self.mark_wait(a)
         if not a.waiting:
             a.last_replan = self.now
         a.attempt, a.blocker = nxt, owner
@@ -395,6 +452,11 @@ class Simulation:
         if not a.schedule:
             if self.now < a.retry_at:
                 return self.mark_wait(a, a.goal)
+            if self.dynamic_blocked and not self.reachable(a.cell, a.goal):
+                a.retry_at = self.now + PLAN_RETRY      # 장애물로 길이 없음 → 정지 대기 후 재시도
+                self.note_unreachable(a)
+                return self.mark_wait(a)
+            a.unreach_since = None
             moves = self.planner.plan_timed(a.idx, a.cell, a.goal, self.now, a.heading, a.loaded,
                                             goal_release=self.expected_release(a.goal))
             if moves is None:
@@ -409,6 +471,9 @@ class Simulation:
             target = next((n for n in ahead if n in self._zone_cells), nxt)
             return self.mark_wait(a, target)
         owner = self.holder(nxt, a)
+        if owner is OBSTACLE:
+            a.schedule = None
+            return self.mark_wait(a)
         if owner is not None or self.now > dep:
             # 앞 AMR 가 계획보다 늦게 떠나 예약이 어긋남 → 멈추고 재계획 (물리적 충돌은 엔진이 막음)
             self.mismatch_replans += 1
@@ -437,6 +502,111 @@ class Simulation:
             rem = max(0, self.tag_ready[h.job.job_id] - self.now) + T(h.job.order.t_load)
             return self.now + rem + P.RESTART_TICKS
         return None
+
+    # ------------------------------------------------------------ 현실적 제약 지원 (방해요소가 호출)
+    def log_event(self, **kw):
+        kw.setdefault("time", round(self.now * P.TICK, 1))
+        self.event_log.append(kw)
+
+    def obstacle_age(self) -> int:
+        return max((self.now - t for t in self.obstacle_since.values()), default=0)
+
+    def reachable(self, a, b) -> bool:
+        if not self.dynamic_blocked or a == b:
+            return True
+        key = (a, b)
+        if key not in self._reach_cache:
+            self._reach_cache[key] = astar(self.grid, a, b, self.dynamic_blocked) is not None
+        return self._reach_cache[key]
+
+    def note_unreachable(self, a: AMR):
+        if a.unreach_since is None:
+            a.unreach_since = self.now
+
+    def is_unstarted(self, a: AMR) -> bool:
+        """미착수 작업: 아직 화물을 싣지 않았고 작업 위치로 가는 중이거나 입고장 대기 중."""
+        return a.job is not None and not a.loaded and not a.tasks and a.stage in ("TO_IN", "AT_IN", "TO_PICK", "TO_RFIDBUF")
+
+    def release_task(self, a: AMR, reason: str, hold_until: int = 0):
+        """AMR 의 현재 작업을 내려놓고 대기 목록으로 되돌림 (재배정 대상). completed 작업은 해당 없음."""
+        task = a.job
+        if task is None:
+            return None
+        if task.kind == "OUT" and a.slots[1]:
+            self.inventory.reserved.discard(a.slots[1])
+        task.reassigned += 1
+        task.hold_until = max(task.hold_until, hold_until)
+        if a.rec is not None:
+            a.rec.reassigned += 1
+        a.job, a.rec, a.loaded = None, None, False
+        a.tasks.clear()
+        a.goal, a.stage, a.path, a.schedule = None, "IDLE", None, None
+        self.add_task(task)
+        return task
+
+    def cancel_order(self, task: Task, reason: str):
+        rec = self.records[task.job_id]
+        rec.status = "취소"
+        self.canceled += 1
+        self.dirty = True
+
+    def place_obstacle(self, cells, name):
+        """통로 장애물 발생: 막힌 칸 추가 → 경로가 지나는 AMR 즉시 A* 우회 (우회 추가 거리 반환)."""
+        before = {a.name: len(static_path(a.pos, a.goal)) for a in self.amrs
+                  if a.goal is not None and a.pos != a.goal}
+        self.dynamic_blocked.update(cells)
+        self._reach_cache.clear()
+        self.obstacle_since[name] = self.now
+        extra, detoured = 0, []
+        for a in self.amrs:
+            hit = (a.path and set(a.path) & set(cells)) or (a.schedule and {n for _, n, _ in a.schedule} & set(cells))
+            if not hit:
+                continue
+            a.path, a.schedule = None, None
+            p = astar(self.grid, a.pos, a.goal, self.dynamic_blocked)
+            if p is not None and a.name in before:
+                extra += max(0, len(p) - before[a.name])
+                detoured.append(a.name)
+        if self.coop:
+            self._obs_entries[name] = [self.planner.table.reserve(c, self.now, 1 << 60, -100 - len(self._obs_entries))
+                                       for c in cells]
+        return extra, detoured
+
+    def remove_obstacle(self, cells, name):
+        self.dynamic_blocked.difference_update(cells)
+        self._reach_cache.clear()
+        self.obstacle_since.pop(name, None)
+        if self.coop:
+            for k, entry in self._obs_entries.pop(name, []):
+                try:
+                    self.planner.table.cells[k].remove(entry)
+                except ValueError:
+                    pass
+        for a in self.amrs:
+            if a.goal is not None and a.unreach_since is not None:
+                a.retry_at = self.now
+        self.dirty = True
+
+    def fault_start(self, a: AMR):
+        """AMR 안전정지 시작: CASE2 는 예약을 내려놓고 지금 칸(이동 중이면 두 칸)을 점유로 둔다."""
+        if self.coop:
+            self.planner.table.release_agent(a.idx)
+            self.planner.park(a.idx, a.cell, self.now)
+            if a.next_cell is not None:
+                self.planner.park(a.idx, a.next_cell, self.now)
+            a.schedule = None
+
+    def hook_rfid(self, a: AMR, task) -> bool:
+        for d in self.disturbances:
+            if d.on_rfid(self, a, task):
+                return True
+        return False
+
+    def hook_pick(self, a: AMR, task) -> bool:
+        for d in self.disturbances:
+            if d.on_pick(self, a, task):
+                return True
+        return False
 
     # ------------------------------------------------------------ 충돌 → 작업자 개입 (인력 의존도)
     def on_collision(self, ep):
@@ -534,11 +704,12 @@ class Simulation:
             if a.tasks:
                 task = a.tasks[0]
                 task[1] -= 1
+                kind = task[0]
                 if task[1] <= 0:
                     a.tasks.popleft()
                     if not a.tasks:
                         a.after_tasks(a)
-                return "work"
+                return "wait" if kind in WAIT_TASKS else "work"
             if a.stage == "AT_IN":
                 if self.now >= self.tag_ready[a.job.job_id]:
                     self.run_tasks(a, "AT_IN", [("LOAD", T(a.job.order.t_load))], self.after_load)
@@ -601,7 +772,7 @@ class Simulation:
 
     @property
     def finished(self) -> bool:
-        return self.done >= len(self.jobs)
+        return self.done + self.canceled >= len(self.jobs) + self.extra_orders
 
     def run(self, max_ticks: int = 10 ** 7) -> SimResult:
         while not self.finished:
@@ -629,9 +800,10 @@ class Simulation:
     def result(self) -> SimResult:
         episodes = self.detector.finish()
         # 주문별 문제 카운트 귀속
+        by_id = {r.order_id: r for r in self.records.values()}
         for ep in episodes:
             for oid in ep.orders:
-                rec = self.records[int(oid[1:])]
+                rec = by_id[oid]
                 rec.problems[ep.kind] = rec.problems.get(ep.kind, 0) + 1
                 rec.problem_ticks[ep.kind] = rec.problem_ticks.get(ep.kind, 0) + ep.duration
         snap = self.inventory.snapshot_accuracy()
