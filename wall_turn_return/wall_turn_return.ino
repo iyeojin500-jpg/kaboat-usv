@@ -177,6 +177,7 @@ byte frontIdx = 0;
 int  frontDist = NO_ECHO;          // 최근 3개의 중앙값
 unsigned long lastFrontPingMs = 0;
 byte nearCount = 0;                // 정지 조건 연속 충족 횟수
+int  stopThresholdCm = STOP_DISTANCE_CM;  // 현재 상태의 정지 판정 거리
 int  leftOpen = NO_ECHO, rightOpen = NO_ECHO;
 
 /* =============================================================================
@@ -234,13 +235,14 @@ void driveMotors() {
   setMotor(RA, RB, outR, REVERSE_RIGHT);
 }
 
-// 직진 방향 제어 (확정 제어식). TRIM은 직진 전용.
+// 직진 방향 제어 : 직진 시험 코드의 확정 제어식 그대로. wantL/wantR만 계산한다.
+// (출력은 호출한 쪽에서 driveMotors()로 따로 내보낸다 - 원래 시험 코드와 같은 구조)
+// TRIM은 직진 전용이므로 여기에만 들어간다.
 void headingForward(float tgt, int base) {
   float e = normalizeAngle(tgt - yaw);
   int h = constrain((int)roundf(KP * e), -H_LIMIT, H_LIMIT);
   wantL = constrain(base + h + LEFT_TRIM,  0, MAX_PWM);
   wantR = constrain(base - h + RIGHT_TRIM, 0, MAX_PWM);
-  driveMotors();
 }
 
 // 제자리 선회 출력. power > 0 = 시계방향(왼쪽 전진 + 오른쪽 후진)
@@ -284,27 +286,26 @@ int median3(int a, int b, int c) {
   return b;
 }
 
-// 전방만 주기적으로 읽어 중앙값을 갱신한다
+// 전방만 주기적으로 읽어 중앙값을 갱신하고, 정지 조건 연속 횟수를 센다
 void updateSensors() {
   unsigned long now = millis();
-  if (now - lastFrontPingMs >= PING_INTERVAL_MS) {
-    lastFrontPingMs = now;
-    frontBuf[frontIdx] = readUltrasonic(TRIG_F, ECHO_F);
-    frontIdx = (frontIdx + 1) % 3;
-    frontDist = median3(frontBuf[0], frontBuf[1], frontBuf[2]);
-  }
-}
+  if (now - lastFrontPingMs < PING_INTERVAL_MS) return;   // 같은 센서는 60ms 간격
+  lastFrontPingMs = now;
 
-// 전방 거리가 th 이내로 "연속 NEAR_COUNT_NEED회" 읽혔는지
-bool frontReached(int th) {
-  static unsigned long lastCheckMs = 0;
-  if (lastFrontPingMs == lastCheckMs) return (nearCount >= NEAR_COUNT_NEED);
-  lastCheckMs = lastFrontPingMs;
-  if (frontDist != NO_ECHO && frontDist <= th) {
+  frontBuf[frontIdx] = readUltrasonic(TRIG_F, ECHO_F);
+  frontIdx = (frontIdx + 1) % 3;
+  frontDist = median3(frontBuf[0], frontBuf[1], frontBuf[2]);  // 물결/기포 대비
+
+  // 새로 읽힌 값에 대해서만 센다 (한 번 읽힌 값으로 정지 판정하지 않기 위해)
+  if (frontDist != NO_ECHO && frontDist <= stopThresholdCm) {
     if (nearCount < 250) nearCount++;
   } else {
     nearCount = 0;
   }
+}
+
+// 전방 거리가 정지 판정 거리 이내로 연속 NEAR_COUNT_NEED회 읽혔는지
+bool frontReached() {
   return (nearCount >= NEAR_COUNT_NEED);
 }
 
@@ -638,10 +639,12 @@ void loop() {
 
     case S_STRAIGHT: {                 // ① 직진 : 목표 0도, 40cm부터 감속
       target = 0.0f;
+      stopThresholdCm = STOP_DISTANCE_CM;
       int base = (frontDist != NO_ECHO && frontDist <= SLOW_DISTANCE_CM)
                  ? APPROACH_PWM : BASE_PWM;
-      headingForward(target, base);
-      if (frontReached(STOP_DISTANCE_CM)) {   // 연속 2회
+      headingForward(target, base);     // wantL/wantR 계산 (확정 제어식)
+      driveMotors();                    // 소프트 스타트 적용해 출력
+      if (frontReached()) {              // 연속 2회
         stopMotors();
         enterState(S_STOPWAIT);
         chooseTurnDirection();         // 좌/우 1회씩 읽어 선회 방향 결정
@@ -691,12 +694,14 @@ void loop() {
 
     case S_RETURN: {                   // ④ 복귀 직진 : 목표는 returnTarget 고정
       target = returnTarget;           // ※ 다시 계산하지 않는다
+      stopThresholdCm = RETURN_STOP_DISTANCE_CM;
       int base = (frontDist != NO_ECHO && frontDist <= SLOW_DISTANCE_CM)
                  ? APPROACH_PWM : BASE_PWM;
-      headingForward(target, base);
+      headingForward(target, base);     // 직진과 같은 확정 제어식
+      driveMotors();
       bool armed = (now - stateEnterMs >= RETURN_ARM_MS);  // 선회 직후 1.5초는 무시
       if (!armed) nearCount = 0;
-      if (armed && frontReached(RETURN_STOP_DISTANCE_CM)) {
+      if (armed && frontReached()) {
         finish(ST_OK);
         return;
       }
